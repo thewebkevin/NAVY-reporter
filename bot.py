@@ -1,9 +1,11 @@
+import asyncio
 import discord
 from discord.ext import commands, tasks
 from discord import app_commands
 import asyncpg
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone, timedelta
 
@@ -350,6 +352,7 @@ def _build_loss_embed(unit: str, quantity: int, hex: str, war: int,
 # ── Bot setup ─────────────────────────────────────────────────────────────────
 intents = discord.Intents.default()
 intents.message_content = True
+intents.members = True  # needed to see who holds the NAVY and rank roles (roster)
 bot  = commands.Bot(command_prefix="!", intents=intents)
 tree = bot.tree
 
@@ -372,11 +375,16 @@ async def on_ready():
                     bot.add_view(view)
             if not check_stockpiles.is_running():
                 check_stockpiles.start()
+            async with (await get_pool()).acquire() as conn:
+                await conn.execute(ROSTER_SCHEMA)
         else:
             print("[stockpile] DATABASE_URL not set — stockpile timer feature disabled.")
         _stockpile_setup_done = True
     await tree.sync()
     print(f"Logged in as {bot.user} — slash commands synced.")
+    # Catch up on any role changes that happened while the bot was offline.
+    for guild in bot.guilds:
+        schedule_roster_refresh(guild)
 
 
 # ── Global error handler ──────────────────────────────────────────────────────
@@ -1289,6 +1297,254 @@ async def check_stockpiles():
                 except discord.Forbidden:
                     pass
             await set_last_warned(row["id"])
+
+
+# ── Navy roster ─────────────────────────────────────────────────────────────────
+# A single embed per server listing every member with the NAVY role, grouped by rank.
+# It edits itself whenever roles or nicknames change; /roster refresh is the manual backup.
+
+ROSTER_MEMBER_ROLE = "navy"
+ROSTER_RANKS = [  # highest first; matched against Discord role names, ignoring capitals
+    "Admiral", "Vice Admiral", "Rear Admiral", "Commodore", "Chief Officer",
+    "Petty Officer", "Officer Cadet", "Midshipman", "Able Seaman", "Seaman", "Seaman Recruit",
+]
+ROSTER_UNASSIGNED = "Unassigned"
+ROSTER_REFRESH_DELAY = 5  # seconds; batches bursts of role changes into one edit
+
+ROSTER_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS roster_posts (
+        guild_id   BIGINT PRIMARY KEY,
+        channel_id BIGINT NOT NULL,
+        message_id BIGINT NOT NULL
+    );
+"""
+
+# Tags such as "[NAVY]", "{NAVY}" or "【NAVY】" anywhere in a nickname.
+_ROSTER_TAG_RE = re.compile(r"\[[^\]]*\]|\{[^}]*\}|【[^】]*】")
+
+
+def roster_display_name(member: discord.Member) -> str:
+    """Server nickname with clan tags stripped: '[NAVY] PharaohRa' -> 'PharaohRa'."""
+    cleaned = _ROSTER_TAG_RE.sub("", member.display_name)
+    cleaned = " ".join(cleaned.split()).strip(" |-·•")
+    return cleaned or member.display_name
+
+
+def build_roster_embed(guild: discord.Guild) -> discord.Embed:
+    roles_by_name = {r.name.lower(): r for r in guild.roles}
+    navy_role = roles_by_name.get(ROSTER_MEMBER_ROLE)
+    rank_roles = [(rank, roles_by_name.get(rank.lower())) for rank in ROSTER_RANKS]
+    missing = [rank for rank, role in rank_roles if role is None]
+
+    sections: dict[str, list[str]] = {rank: [] for rank in ROSTER_RANKS}
+    sections[ROSTER_UNASSIGNED] = []
+    members = [m for m in (navy_role.members if navy_role else []) if not m.bot]
+    for member in members:
+        member_role_ids = {r.id for r in member.roles}
+        # Highest rank wins, so someone mid-promotion is listed once, under the higher rank.
+        rank = next((rank for rank, role in rank_roles if role and role.id in member_role_ids),
+                    ROSTER_UNASSIGNED)
+        sections[rank].append(discord.utils.escape_markdown(roster_display_name(member)))
+
+    embed = discord.Embed(
+        title="⚓ NAVY Roster",
+        description=f"**Total strength: {len(members)}**",
+        color=0x1f3a5f,
+    )
+    if navy_role is None:
+        embed.description += f"\n⚠️ No role named **{ROSTER_MEMBER_ROLE}** found on this server."
+
+    for rank, names in sections.items():
+        if not names:
+            continue
+        names.sort(key=str.lower)
+        # A field holds at most 1024 characters; continue long ranks in extra fields.
+        chunks, current = [], ""
+        for name in names:
+            line = f"• {name}"
+            if current and len(current) + 1 + len(line) > 1024:
+                chunks.append(current)
+                current = line
+            else:
+                current = f"{current}\n{line}" if current else line
+        chunks.append(current)
+        for i, chunk in enumerate(chunks):
+            title = f"{rank} ({len(names)})" if i == 0 else f"{rank} (cont.)"
+            embed.add_field(name=title, value=chunk, inline=False)
+
+    if missing:
+        embed.add_field(name="⚠️ Rank roles not found", value=", ".join(missing), inline=False)
+    embed.set_footer(text="Updates automatically · Last updated")
+    embed.timestamp = datetime.now(timezone.utc)
+    return embed
+
+
+async def get_roster_post(guild_id: int) -> dict | None:
+    pool = await get_pool()
+    row = await pool.fetchrow("SELECT * FROM roster_posts WHERE guild_id=$1", guild_id)
+    return dict(row) if row else None
+
+
+async def save_roster_post(guild_id: int, channel_id: int, message_id: int):
+    pool = await get_pool()
+    await pool.execute(
+        """INSERT INTO roster_posts (guild_id, channel_id, message_id) VALUES ($1,$2,$3)
+           ON CONFLICT (guild_id) DO UPDATE SET channel_id=$2, message_id=$3""",
+        guild_id, channel_id, message_id,
+    )
+
+
+async def delete_roster_post(guild_id: int):
+    pool = await get_pool()
+    await pool.execute("DELETE FROM roster_posts WHERE guild_id=$1", guild_id)
+
+
+async def fetch_roster_message(guild: discord.Guild, post: dict) -> discord.Message | None:
+    channel = guild.get_channel(post["channel_id"])
+    if channel is None:
+        return None
+    try:
+        return await channel.fetch_message(post["message_id"])
+    except (discord.NotFound, discord.Forbidden):
+        return None
+
+
+async def refresh_roster(guild: discord.Guild) -> bool:
+    """Re-renders this server's roster message. Returns False if there is no roster post
+    (or its message was deleted, in which case the stale record is cleared)."""
+    if not DATABASE_URL:
+        return False
+    post = await get_roster_post(guild.id)
+    if not post:
+        return False
+    if not guild.chunked:
+        await guild.chunk()
+    msg = await fetch_roster_message(guild, post)
+    if msg is None:
+        await delete_roster_post(guild.id)
+        return False
+    await msg.edit(embed=build_roster_embed(guild))
+    return True
+
+
+_roster_pending: dict[int, asyncio.Task] = {}
+
+
+def schedule_roster_refresh(guild: discord.Guild):
+    """Refreshes the roster shortly, merging several quick changes into one edit."""
+    if not DATABASE_URL or guild.id in _roster_pending:
+        return
+
+    async def runner():
+        try:
+            await asyncio.sleep(ROSTER_REFRESH_DELAY)
+        finally:
+            # Cleared before the edit, so a change made during the edit schedules another one.
+            _roster_pending.pop(guild.id, None)
+        try:
+            await refresh_roster(guild)
+        except Exception as e:
+            print(f"[roster] refresh failed for guild {guild.id}: {e}")
+
+    _roster_pending[guild.id] = asyncio.create_task(runner())
+
+
+def _roster_relevant(member: discord.Member) -> bool:
+    names = {r.name.lower() for r in member.roles}
+    return ROSTER_MEMBER_ROLE in names
+
+
+@bot.event
+async def on_member_update(before: discord.Member, after: discord.Member):
+    if before.roles != after.roles or (
+        before.display_name != after.display_name and _roster_relevant(after)
+    ):
+        schedule_roster_refresh(after.guild)
+
+
+@bot.event
+async def on_member_remove(member: discord.Member):
+    if _roster_relevant(member):
+        schedule_roster_refresh(member.guild)
+
+
+@bot.event
+async def on_guild_role_update(before: discord.Role, after: discord.Role):
+    if before.name != after.name:
+        schedule_roster_refresh(after.guild)
+
+
+@bot.event
+async def on_guild_role_create(role: discord.Role):
+    schedule_roster_refresh(role.guild)
+
+
+@bot.event
+async def on_guild_role_delete(role: discord.Role):
+    schedule_roster_refresh(role.guild)
+
+
+async def ensure_roster_db(interaction: discord.Interaction) -> bool:
+    if not DATABASE_URL:
+        await interaction.response.send_message(
+            "⚠️ The roster needs the Postgres database (`DATABASE_URL`) attached to this bot on Railway.",
+            ephemeral=True,
+        )
+        return False
+    return True
+
+
+roster_group = app_commands.Group(name="roster", description="NAVY roster grouped by rank")
+
+
+@roster_group.command(name="post", description="Post the NAVY roster in this channel (replaces any earlier roster post)")
+@officer_only()
+async def roster_post_cmd(interaction: discord.Interaction):
+    if not await ensure_roster_db(interaction):
+        return
+    await interaction.response.defer(ephemeral=True)
+    guild = interaction.guild
+    if not guild.chunked:
+        await guild.chunk()
+
+    old = await get_roster_post(guild.id)
+    try:
+        msg = await interaction.channel.send(embed=build_roster_embed(guild))
+    except discord.Forbidden:
+        await interaction.followup.send(
+            "❌ I don't have permission to send messages or embeds in this channel.", ephemeral=True,
+        )
+        return
+    await save_roster_post(guild.id, msg.channel.id, msg.id)
+
+    if old and old["message_id"] != msg.id:
+        old_msg = await fetch_roster_message(guild, old)
+        if old_msg:
+            try:
+                await old_msg.delete()
+            except (discord.NotFound, discord.Forbidden):
+                pass
+    await interaction.followup.send(
+        "✅ Roster posted. It will update itself as ranks and the NAVY role change.", ephemeral=True,
+    )
+
+
+@roster_group.command(name="refresh", description="Re-check everyone's roles and update the roster now")
+@officer_only()
+async def roster_refresh_cmd(interaction: discord.Interaction):
+    if not await ensure_roster_db(interaction):
+        return
+    await interaction.response.defer(ephemeral=True)
+    if await refresh_roster(interaction.guild):
+        await interaction.followup.send("✅ Roster updated.", ephemeral=True)
+    else:
+        await interaction.followup.send(
+            "⚠️ There's no roster post yet (or it was deleted). Run `/roster post` in the channel you want it in.",
+            ephemeral=True,
+        )
+
+
+tree.add_command(roster_group)
 
 
 # ── Run ───────────────────────────────────────────────────────────────────────
