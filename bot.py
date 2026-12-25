@@ -1314,8 +1314,8 @@ ROSTER_REFRESH_DELAY = 5  # seconds; batches bursts of role changes into one edi
 ROSTER_SCHEMA = """
     CREATE TABLE IF NOT EXISTS roster_posts (
         guild_id   BIGINT PRIMARY KEY,
-        channel_id BIGINT NOT NULL,
-        message_id BIGINT NOT NULL
+        channel_id  BIGINT   NOT NULL,
+        message_ids BIGINT[] NOT NULL  -- one message per page, in order
     );
 """
 
@@ -1330,7 +1330,8 @@ def roster_display_name(member: discord.Member) -> str:
     return cleaned or member.display_name
 
 
-def build_roster_embed(guild: discord.Guild) -> discord.Embed:
+def _roster_fields(guild: discord.Guild) -> tuple[int, str, list[tuple[str, str]]]:
+    """Returns (total members, warning text, [(field name, field value), ...])."""
     roles_by_name = {r.name.lower(): r for r in guild.roles}
     navy_role = roles_by_name.get(ROSTER_MEMBER_ROLE)
     rank_roles = [(rank, roles_by_name.get(rank.lower())) for rank in ROSTER_RANKS]
@@ -1344,16 +1345,9 @@ def build_roster_embed(guild: discord.Guild) -> discord.Embed:
         # Highest rank wins, so someone mid-promotion is listed once, under the higher rank.
         rank = next((rank for rank, role in rank_roles if role and role.id in member_role_ids),
                     ROSTER_UNASSIGNED)
-        sections[rank].append(discord.utils.escape_markdown(roster_display_name(member)))
+        sections[rank].append(discord.utils.escape_markdown(roster_display_name(member))[:200])
 
-    embed = discord.Embed(
-        title="⚓ NAVY Roster",
-        description=f"**Total strength: {len(members)}**",
-        color=0x1f3a5f,
-    )
-    if navy_role is None:
-        embed.description += f"\n⚠️ No role named **{ROSTER_MEMBER_ROLE}** found on this server."
-
+    fields: list[tuple[str, str]] = []
     for rank, names in sections.items():
         if not names:
             continue
@@ -1369,14 +1363,54 @@ def build_roster_embed(guild: discord.Guild) -> discord.Embed:
                 current = f"{current}\n{line}" if current else line
         chunks.append(current)
         for i, chunk in enumerate(chunks):
-            title = f"{rank} ({len(names)})" if i == 0 else f"{rank} (cont.)"
-            embed.add_field(name=title, value=chunk, inline=False)
+            fields.append((f"{rank} ({len(names)})" if i == 0 else f"{rank} (cont.)", chunk))
 
+    warning = ""
+    if navy_role is None:
+        warning = f"⚠️ No role named **{ROSTER_MEMBER_ROLE}** found on this server."
     if missing:
-        embed.add_field(name="⚠️ Rank roles not found", value=", ".join(missing), inline=False)
-    embed.set_footer(text="Updates automatically · Last updated")
-    embed.timestamp = datetime.now(timezone.utc)
-    return embed
+        fields.append(("⚠️ Rank roles not found", ", ".join(missing)))
+    return len(members), warning, fields
+
+
+# Discord allows 6,000 characters across all embeds in one message and 25 fields per embed,
+# so the roster is one embed per message, split over as many messages as it needs.
+ROSTER_PAGE_CHAR_BUDGET = 5500  # leaves room for the title, description and footer
+ROSTER_PAGE_MAX_FIELDS = 25
+
+
+def build_roster_embeds(guild: discord.Guild) -> list[discord.Embed]:
+    total, warning, fields = _roster_fields(guild)
+
+    pages: list[list[tuple[str, str]]] = [[]]
+    used = 0
+    for name, value in fields:
+        size = len(name) + len(value)
+        if pages[-1] and (used + size > ROSTER_PAGE_CHAR_BUDGET or len(pages[-1]) >= ROSTER_PAGE_MAX_FIELDS):
+            pages.append([])
+            used = 0
+        pages[-1].append((name, value))
+        used += size
+
+    now = datetime.now(timezone.utc)
+    embeds = []
+    for i, page in enumerate(pages):
+        if i == 0:
+            description = f"**Total strength: {total}**"
+            if warning:
+                description += f"\n{warning}"
+            embed = discord.Embed(title="⚓ NAVY Roster", description=description, color=0x1f3a5f)
+        else:
+            embed = discord.Embed(title="⚓ NAVY Roster (cont.)", color=0x1f3a5f)
+        for name, value in page:
+            embed.add_field(name=name, value=value, inline=False)
+        footer = "Updates automatically · Last updated"
+        if len(pages) > 1:
+            footer = f"Page {i + 1}/{len(pages)} · {footer}"
+        embed.set_footer(text=footer)
+        embed.timestamp = now
+        embeds.append(embed)
+    return embeds
 
 
 async def get_roster_post(guild_id: int) -> dict | None:
@@ -1385,12 +1419,12 @@ async def get_roster_post(guild_id: int) -> dict | None:
     return dict(row) if row else None
 
 
-async def save_roster_post(guild_id: int, channel_id: int, message_id: int):
+async def save_roster_post(guild_id: int, channel_id: int, message_ids: list[int]):
     pool = await get_pool()
     await pool.execute(
-        """INSERT INTO roster_posts (guild_id, channel_id, message_id) VALUES ($1,$2,$3)
-           ON CONFLICT (guild_id) DO UPDATE SET channel_id=$2, message_id=$3""",
-        guild_id, channel_id, message_id,
+        """INSERT INTO roster_posts (guild_id, channel_id, message_ids) VALUES ($1,$2,$3)
+           ON CONFLICT (guild_id) DO UPDATE SET channel_id=$2, message_ids=$3""",
+        guild_id, channel_id, message_ids,
     )
 
 
@@ -1399,19 +1433,44 @@ async def delete_roster_post(guild_id: int):
     await pool.execute("DELETE FROM roster_posts WHERE guild_id=$1", guild_id)
 
 
-async def fetch_roster_message(guild: discord.Guild, post: dict) -> discord.Message | None:
-    channel = guild.get_channel(post["channel_id"])
+class RosterChannelGone(Exception):
+    """The roster's channel or thread no longer exists."""
+
+
+async def resolve_roster_channel(guild: discord.Guild, channel_id: int):
+    """Finds a channel or thread by ID, asking Discord if it isn't cached (e.g. archived
+    threads and forum posts). Raises RosterChannelGone if it was deleted."""
+    channel = guild.get_channel_or_thread(channel_id)
     if channel is None:
-        return None
+        try:
+            channel = await guild.fetch_channel(channel_id)
+        except discord.NotFound:
+            raise RosterChannelGone()
+    if isinstance(channel, discord.Thread) and channel.archived:
+        # Messages in an archived thread or forum post can't be edited until it's reopened.
+        try:
+            await channel.edit(archived=False)
+        except discord.HTTPException as e:
+            print(f"[roster] couldn't unarchive thread {channel_id}: {e}")
+    return channel
+
+
+async def delete_roster_messages(guild: discord.Guild, post: dict):
     try:
-        return await channel.fetch_message(post["message_id"])
-    except (discord.NotFound, discord.Forbidden):
-        return None
+        channel = await resolve_roster_channel(guild, post["channel_id"])
+    except (RosterChannelGone, discord.HTTPException):
+        return
+    for message_id in post["message_ids"]:
+        try:
+            await channel.get_partial_message(message_id).delete()
+        except discord.HTTPException:
+            pass
 
 
 async def refresh_roster(guild: discord.Guild) -> bool:
-    """Re-renders this server's roster message. Returns False if there is no roster post
-    (or its message was deleted, in which case the stale record is cleared)."""
+    """Re-renders this server's roster. Returns False if there is no roster post (or it was
+    deleted, in which case the record is cleared). Other errors, such as a missing permission
+    or a Discord outage, are raised and the record is kept so a later refresh can retry."""
     if not DATABASE_URL:
         return False
     post = await get_roster_post(guild.id)
@@ -1419,11 +1478,29 @@ async def refresh_roster(guild: discord.Guild) -> bool:
         return False
     if not guild.chunked:
         await guild.chunk()
-    msg = await fetch_roster_message(guild, post)
-    if msg is None:
+    try:
+        channel = await resolve_roster_channel(guild, post["channel_id"])
+    except RosterChannelGone:
         await delete_roster_post(guild.id)
         return False
-    await msg.edit(embed=build_roster_embed(guild))
+
+    embeds = build_roster_embeds(guild)
+    message_ids = list(post["message_ids"])
+    if len(embeds) == len(message_ids):
+        try:
+            for message_id, embed in zip(message_ids, embeds):
+                await channel.get_partial_message(message_id).edit(embed=embed)
+            return True
+        except discord.NotFound:
+            # A roster message was deleted by hand: treat the whole post as removed.
+            await delete_roster_messages(guild, post)
+            await delete_roster_post(guild.id)
+            return False
+
+    # The roster needs a different number of messages: repost it in place so pages stay in order.
+    await delete_roster_messages(guild, post)
+    new_ids = [(await channel.send(embed=embed)).id for embed in embeds]
+    await save_roster_post(guild.id, channel.id, new_ids)
     return True
 
 
@@ -1508,22 +1585,24 @@ async def roster_post_cmd(interaction: discord.Interaction):
         await guild.chunk()
 
     old = await get_roster_post(guild.id)
+    new_ids = []
     try:
-        msg = await interaction.channel.send(embed=build_roster_embed(guild))
+        for embed in build_roster_embeds(guild):
+            new_ids.append((await interaction.channel.send(embed=embed)).id)
     except discord.Forbidden:
+        for message_id in new_ids:
+            try:
+                await interaction.channel.get_partial_message(message_id).delete()
+            except discord.HTTPException:
+                pass
         await interaction.followup.send(
-            "❌ I don't have permission to send messages or embeds in this channel.", ephemeral=True,
+            "❌ I don't have permission to send messages or embeds here.", ephemeral=True,
         )
         return
-    await save_roster_post(guild.id, msg.channel.id, msg.id)
+    await save_roster_post(guild.id, interaction.channel.id, new_ids)
 
-    if old and old["message_id"] != msg.id:
-        old_msg = await fetch_roster_message(guild, old)
-        if old_msg:
-            try:
-                await old_msg.delete()
-            except (discord.NotFound, discord.Forbidden):
-                pass
+    if old:
+        await delete_roster_messages(guild, old)
     await interaction.followup.send(
         "✅ Roster posted. It will update itself as ranks and the NAVY role change.", ephemeral=True,
     )
