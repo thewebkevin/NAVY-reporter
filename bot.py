@@ -1013,7 +1013,10 @@ class StockpileSelect(discord.ui.Select):
             discord.SelectOption(
                 label=r["name"][:100],
                 value=str(r["id"]),
-                description=f"Stockpile #{r['id']} · {STOCKPILE_STATUS_EMOJI.get(r['status'], '⚪')} {r['status']}",
+                description=(
+                    f"📍 {r['location'] or '—'} · #{r['id']} · "
+                    f"{STOCKPILE_STATUS_EMOJI.get(r['status'], '⚪')} {r['status']}"
+                )[:100],
             )
             for r in rows
         ]
@@ -1269,10 +1272,15 @@ async def check_stockpiles():
                 role_id = row["warn_role_id"] or await get_default_role(row["guild_id"])
                 mention = f"<@&{role_id}>" if role_id else ""
                 unix = int(expires_at.timestamp())
+                label = f"**{row['name']}**"
+                if row["location"]:
+                    label += f" (📍 {row['location']})"
                 if new_status == "expired":
-                    body = f"🔴 **{row['name']}** stockpile timer has EXPIRED (was due <t:{unix}:R>) — it may already be gone!"
+                    body = f"🔴 {label} stockpile timer has EXPIRED (was due <t:{unix}:R>) — it may already be gone!"
                 else:
-                    body = f"🟡 **{row['name']}** stockpile timer expires <t:{unix}:R> — someone needs to refresh it in-game."
+                    body = f"🟡 {label} stockpile timer expires <t:{unix}:R> — someone needs to refresh it in-game."
+                if row["message_id"]:
+                    body += f"\n↪ https://discord.com/channels/{row['guild_id']}/{row['channel_id']}/{row['message_id']}"
                 if not role_id:
                     body += "\n*(No warning role configured — an admin can run `/stockpile set_default_role`.)*"
                 text = f"{mention} {body}".strip()
